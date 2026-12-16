@@ -98,4 +98,5 @@ export interface BatchProgress {
  */
 export interface Env {
   LOF_CACHE: KVNamespace;             // KV 存储
+  ADMIN_TOKEN?: string;               // 管理/写接口 Bearer 令牌（未配置时写接口 fail-closed 返回 503）
 }

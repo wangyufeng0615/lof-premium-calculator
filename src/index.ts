@@ -2,10 +2,13 @@
  * LOF基金溢价率计算工具 - Cloudflare Workers
  *
  * 功能:
- * - GET /           API 说明
- * - GET /calculate  触发一轮分批计算（完成后更新缓存）
- * - GET /data       从缓存获取数据
- * - GET /health     健康检查
+ * - GET  /            前端页面（只读）
+ * - GET  /api         API 说明（只读）
+ * - GET  /data        从缓存获取数据（只读，推荐）
+ * - GET  /health      健康检查（只读）
+ * - GET  /batch/progress  查询分批计算进度（只读）
+ * - POST /calculate, /batch/start, /batch/next, /batch/reset, /lof-admin-*
+ *                     管理与写操作，强制 Bearer ADMIN_TOKEN（未配置时 fail-closed 返回 503）
  *
  * 定时任务:
  * - 交易日北京时间 14:00–16:00 每 2 分钟一次（见 cloudflare.config.ts），推进分批计算；
@@ -15,12 +18,110 @@
 import type { Env, CachedData } from './types';
 import { formatReport } from './calculator';
 import { HTML_PAGE, ADMIN_PAGE } from './frontend';
-
-// 复杂路径只减少误触，不提供身份认证；公开部署时必须由外层访问控制保护。
-const ADMIN_PATH = '/lof-admin-x7k9m2p4';
 import { getProgress, startBatchCalculation, processNextBatch, resetProgress, runScheduledBatch } from './batch-calculator';
 
+const ADMIN_PATH = '/lof-admin-x7k9m2p4';
 const CACHE_KEY = 'lof-premium-data';
+
+const PROTECTED_WRITE_PATHS = new Set([
+  '/calculate',
+  '/batch/start',
+  '/batch/next',
+  '/batch/reset',
+  ADMIN_PATH,
+]);
+
+const PUBLIC_READ_API_PATHS = new Set([
+  '/api',
+  '/data',
+  '/health',
+  '/batch/progress',
+]);
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+};
+
+const PUBLIC_READ_CORS_HEADERS: Record<string, string> = {
+  ...SECURITY_HEADERS,
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+const PRIVATE_HEADERS: Record<string, string> = {
+  ...SECURITY_HEADERS,
+  'Cache-Control': 'no-store',
+};
+
+/**
+ * 基于 SHA-256 摘要的恒定时间字符串比对（消除长度与内容侧信道）
+ */
+export async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(a)),
+    crypto.subtle.digest('SHA-256', enc.encode(b)),
+  ]);
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (x: ArrayBuffer, y: ArrayBuffer) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === 'function') {
+    return subtle.timingSafeEqual(da, db);
+  }
+  const ua = new Uint8Array(da);
+  const ub = new Uint8Array(db);
+  let diff = 0;
+  for (let i = 0; i < ua.length; i++) {
+    diff |= ua[i] ^ ub[i];
+  }
+  return diff === 0;
+}
+
+/**
+ * 写操作与后台路径守卫：仅允许 POST 且强制校验 Bearer ADMIN_TOKEN；
+ * 未配置 env.ADMIN_TOKEN 时 fail-closed 返回 503。
+ */
+async function requireAdminPost(request: Request, env: Env): Promise<Response | null> {
+  if (request.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+      status: 405,
+      headers: {
+        ...PRIVATE_HEADERS,
+        'Allow': 'POST',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+    });
+  }
+
+  const expected = (env.ADMIN_TOKEN || '').trim();
+  if (!expected) {
+    return new Response(JSON.stringify({ error: 'Admin endpoint disabled: ADMIN_TOKEN not configured' }), {
+      status: 503,
+      headers: {
+        ...PRIVATE_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+    });
+  }
+
+  const auth = request.headers.get('Authorization') || '';
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!match || !(await timingSafeEqual(match[1].trim(), expected))) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      status: 401,
+      headers: {
+        ...PRIVATE_HEADERS,
+        'WWW-Authenticate': 'Bearer',
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+    });
+  }
+
+  return null;
+}
 
 /**
  * 获取缓存数据
@@ -48,63 +149,57 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
 
-  // CORS 头
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-  };
+  // 写接口与后台路径：严格拒绝 CORS 预检与非 POST 请求，并强制 Bearer 鉴权（未配置令牌 fail-closed 503）
+  if (PROTECTED_WRITE_PATHS.has(path)) {
+    const denied = await requireAdminPost(request, env);
+    if (denied) return denied;
 
-  // 处理 OPTIONS 预检请求
-  if (request.method === 'OPTIONS') {
-    return new Response(null, { headers: corsHeaders });
+    if (path === '/calculate') return handleCalculate(env, PRIVATE_HEADERS);
+    if (path === ADMIN_PATH) return handleAdmin(PRIVATE_HEADERS);
+    if (path === '/batch/start') return handleBatchStart(env, PRIVATE_HEADERS);
+    if (path === '/batch/next') return handleBatchNext(env, PRIVATE_HEADERS);
+    if (path === '/batch/reset') return handleBatchReset(env, PRIVATE_HEADERS);
   }
 
-  // 路由
+  // 仅对公开只读 API 保留 CORS 预检
+  if (request.method === 'OPTIONS') {
+    if (PUBLIC_READ_API_PATHS.has(path)) {
+      return new Response(null, { status: 204, headers: PUBLIC_READ_CORS_HEADERS });
+    }
+    return new Response(null, { status: 405, headers: { ...PRIVATE_HEADERS, 'Allow': 'GET, HEAD' } });
+  }
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
+      status: 405,
+      headers: { ...PRIVATE_HEADERS, 'Allow': 'GET, HEAD', 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  // 公开只读路由
   if (path === '/' || path === '') {
-    return handleIndex(corsHeaders);
+    return handleIndex(SECURITY_HEADERS);
   }
 
   if (path === '/api') {
-    return handleApiInfo(corsHeaders);
-  }
-
-  if (path === '/calculate') {
-    return handleCalculate(env, corsHeaders);
+    return handleApiInfo(PUBLIC_READ_CORS_HEADERS);
   }
 
   if (path === '/data') {
-    return handleData(url, env, corsHeaders);
+    return handleData(url, env, PUBLIC_READ_CORS_HEADERS);
   }
 
   if (path === '/health') {
-    return handleHealth(corsHeaders);
-  }
-
-  if (path === ADMIN_PATH) {
-    return handleAdmin(corsHeaders);
-  }
-
-  // 批量计算 API
-  if (path === '/batch/start') {
-    return handleBatchStart(env, corsHeaders);
-  }
-
-  if (path === '/batch/next') {
-    return handleBatchNext(env, corsHeaders);
+    return handleHealth(PUBLIC_READ_CORS_HEADERS);
   }
 
   if (path === '/batch/progress') {
-    return handleBatchProgress(env, corsHeaders);
-  }
-
-  if (path === '/batch/reset') {
-    return handleBatchReset(env, corsHeaders);
+    return handleBatchProgress(env, PUBLIC_READ_CORS_HEADERS);
   }
 
   return new Response(JSON.stringify({ error: 'Not Found' }), {
     status: 404,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    headers: { ...PRIVATE_HEADERS, 'Content-Type': 'application/json; charset=utf-8' },
   });
 }
 
@@ -125,11 +220,12 @@ function handleApiInfo(headers: Record<string, string>): Response {
     name: 'LOF基金溢价率计算器',
     version: '1.0.0',
     endpoints: {
-      '/': '前端页面',
-      '/api': 'API 说明',
-      '/data': '从缓存获取数据（推荐）',
-      '/calculate': '触发一轮分批计算（完成后更新缓存）',
-      '/health': '健康检查',
+      '/': '前端页面（只读）',
+      '/api': 'API 说明（只读）',
+      '/data': '从缓存获取数据（只读，推荐）',
+      '/health': '健康检查（只读）',
+      '/batch/progress': '查询分批计算进度（只读）',
+      'POST /calculate': '触发一轮分批计算（需 Bearer ADMIN_TOKEN）',
     },
     params: {
       top: '返回前N只基金 (默认20)',
@@ -182,31 +278,24 @@ async function handleData(
   env: Env,
   headers: Record<string, string>
 ): Promise<Response> {
-  const topN = parseInt(url.searchParams.get('top') || '20', 10);
+  const rawTop = parseInt(url.searchParams.get('top') || '20', 10);
+  const topN = Number.isFinite(rawTop) && rawTop > 0 ? Math.min(rawTop, 1000) : 20;
   const format = url.searchParams.get('format') || 'json';
 
-  let cached = await getCachedData(env);
+  const cached = await getCachedData(env);
 
-  // 无缓存时触发分批计算，数据由定时任务逐批算出
+  // 公开只读接口：缓存缺失/过期时绝不触发写操作，仅返回当前只读进度
   if (!cached) {
-    let progress = await getProgress(env);
-    if (progress.status !== 'running') {
-      try {
-        progress = await startBatchCalculation(env);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown error';
-        return new Response(JSON.stringify({ error: `缓存为空且无法开始计算: ${message}` }), {
-          status: 503,
-          headers: { ...headers, 'Content-Type': 'application/json' },
-        });
-      }
-    }
+    const progress = await getProgress(env);
+    const errorMsg = progress.status === 'running'
+      ? `数据计算中（${progress.currentBatch}/${progress.totalBatches} 批），请稍后刷新`
+      : '暂无有效缓存数据，请等待定时任务自动更新';
     return new Response(JSON.stringify({
-      error: `数据计算中（${progress.currentBatch}/${progress.totalBatches} 批），请稍后刷新`,
+      error: errorMsg,
       progress,
     }), {
       status: 503,
-      headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8' },
+      headers: { ...headers, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
     });
   }
 
@@ -250,11 +339,15 @@ function handleHealth(headers: Record<string, string>): Response {
 }
 
 /**
- * GET /lof-admin-xxx - 管理页面
+ * POST /lof-admin-xxx - 管理页面（需 Bearer ADMIN_TOKEN）
  */
 function handleAdmin(headers: Record<string, string>): Response {
   return new Response(ADMIN_PAGE, {
-    headers: { ...headers, 'Content-Type': 'text/html; charset=utf-8' },
+    headers: {
+      ...headers,
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
   });
 }
 

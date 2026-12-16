@@ -3,11 +3,18 @@ import { bindings, defineConfig, triggers } from "cf/config";
 export default defineConfig({
 	worker: {
 		name: "lof-premium-calculator",
-		compatibilityDate: "2024-12-01",
+		compatibilityDate: "2026-08-04",
 		entrypoint: "src/index.ts",
+		previewUrls: false,
 		observability: {
+			enabled: true,
+			headSamplingRate: 1,
 			issues: {
 				enabled: true,
+			},
+			logs: {
+				enabled: true,
+				invocationLogs: true,
 			},
 		},
 		triggers: [

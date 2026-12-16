@@ -3,7 +3,7 @@
  */
 
 import type { Fund, FundType, FundWithPremium, CalculationResult, DailyPremium } from './types';
-import { fetchLOFList, fetchFundNavBatch, fetchHistoricalPrice, fetchFundNavHistory, fetchHistoricalPrices } from './fetcher';
+import { createFetchContext, fetchLOFList, fetchFundNavBatch, fetchHistoricalPrice, fetchFundNavHistory, fetchHistoricalPrices } from './fetcher';
 
 // 套利成本 (%)
 const PREMIUM_ARBITRAGE_COST = 0.16;   // 溢价套利: 申购+卖出
@@ -76,6 +76,7 @@ function mostCommon<T>(arr: T[]): T | undefined {
  * 计算所有 LOF 基金的溢价率
  */
 export async function calculate(topN: number = 20): Promise<CalculationResult> {
+  const fetchCtx = createFetchContext();
   // 1. 获取 LOF 列表
   const allFunds = await fetchLOFList();
 
@@ -90,7 +91,7 @@ export async function calculate(topN: number = 20): Promise<CalculationResult> {
   const codes = funds.map(f => f.code);
 
   // 3. 批量获取净值（串行获取，确保100%成功率）
-  const navMap = await fetchFundNavBatch(codes, 1);  // 完全串行
+  const navMap = await fetchFundNavBatch(codes, 1, fetchCtx);  // 完全串行
 
   console.log(`净值获取完成: ${navMap.size}/${codes.length}`);
 
@@ -106,7 +107,7 @@ export async function calculate(topN: number = 20): Promise<CalculationResult> {
     if (!nav) continue;
 
     // 使用该基金自己的净值日期获取对应的历史价格
-    const price = await fetchHistoricalPrice(code, nav.navDate);
+    const price = await fetchHistoricalPrice(code, nav.navDate, fetchCtx);
     if (price !== null) {
       priceMap.set(code, price);
     }
@@ -170,7 +171,7 @@ export async function calculate(topN: number = 20): Promise<CalculationResult> {
         // 净值历史已在 fetchFundNav 时缓存，这里直接读取缓存
         // 只需要额外获取价格历史
         const [navHistory, priceHistory] = await Promise.all([
-          fetchFundNavHistory(fund.code, 10),  // 命中缓存，无网络请求
+          fetchFundNavHistory(fund.code, 10, fetchCtx),  // 命中同次任务缓存，无额外网络请求
           fetchHistoricalPrices(fund.code, 10),
         ]);
 

@@ -24,6 +24,9 @@ jobs:
       - name: Type check
         run: bun run tsc --noEmit
 
+      - name: Unit tests
+        run: bun test
+
       - name: Deploy to Cloudflare Workers
         run: bunx cf deploy
         env:

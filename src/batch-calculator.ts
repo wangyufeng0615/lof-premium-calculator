@@ -3,7 +3,7 @@
  */
 
 import type { Env, Fund, FundWithPremium, FundType, BatchProgress, CalculationResult, DailyPremium } from './types';
-import { fetchLOFList, fetchFundNav, fetchHistoricalPrice, fetchFundNavHistory, fetchHistoricalPrices } from './fetcher';
+import { createFetchContext, fetchLOFList, fetchFundNav, fetchHistoricalPrice, fetchFundNavHistory, fetchHistoricalPrices } from './fetcher';
 
 const BATCH_SIZE = 10;  // 每批处理的基金数量
 const BATCH_DELAY = 300; // 每个请求间延迟(ms)
@@ -134,19 +134,20 @@ export async function processNextBatch(env: Env): Promise<BatchProgress> {
   // 获取当前批次的基金
   const batch = funds.slice(start, end);
   const results: FundWithPremium[] = [];
+  const fetchCtx = createFetchContext();
 
   // 逐个处理基金（串行避免限流）
   for (const fund of batch) {
     try {
       // 获取净值
-      const nav = await fetchFundNav(fund.code);
+      const nav = await fetchFundNav(fund.code, fetchCtx);
       if (!nav) {
         await delay(BATCH_DELAY);
         continue;
       }
 
       // 获取历史价格
-      const price = await fetchHistoricalPrice(fund.code, nav.navDate);
+      const price = await fetchHistoricalPrice(fund.code, nav.navDate, fetchCtx);
       if (!price) {
         await delay(BATCH_DELAY);
         continue;
@@ -211,6 +212,7 @@ async function generateFinalResult(env: Env, progress: BatchProgress): Promise<v
   console.log(`获取历史趋势: 前${topFundsForHistory.length}只高溢价基金`);
 
   // 小批量并发获取历史数据
+  const fetchCtx = createFetchContext();
   const HISTORY_BATCH_SIZE = 3;
   for (let i = 0; i < topFundsForHistory.length; i += HISTORY_BATCH_SIZE) {
     const batch = topFundsForHistory.slice(i, i + HISTORY_BATCH_SIZE);
@@ -218,7 +220,7 @@ async function generateFinalResult(env: Env, progress: BatchProgress): Promise<v
     await Promise.all(batch.map(async (fund) => {
       try {
         const [navHistory, priceHistory] = await Promise.all([
-          fetchFundNavHistory(fund.code, 10),
+          fetchFundNavHistory(fund.code, 10, fetchCtx),
           fetchHistoricalPrices(fund.code, 10),
         ]);
 

@@ -9,6 +9,19 @@
 import type { Fund, FundNav } from './types';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+const FETCH_TIMEOUT_MS = 10_000;
+
+export interface FetchContext {
+  priceCache: Map<string, Map<string, number>>;
+  navHistoryCache: Map<string, Map<string, number>>;
+}
+
+export function createFetchContext(): FetchContext {
+  return {
+    priceCache: new Map(),
+    navHistoryCache: new Map(),
+  };
+}
 
 const SINA_HEADERS = {
   'User-Agent': USER_AGENT,
@@ -24,7 +37,10 @@ const sinaSymbol = (code: string) => `${code.startsWith('5') ? 'sh' : 'sz'}${cod
  */
 async function fetchSinaDailyCloses(code: string, days: number): Promise<Map<string, number>> {
   const url = `https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=${sinaSymbol(code)}&scale=240&ma=no&datalen=${days}`;
-  const res = await fetch(url, { headers: SINA_HEADERS });
+  const res = await fetch(url, {
+    headers: SINA_HEADERS,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -71,27 +87,23 @@ async function fetchWithRetry<T>(
   return null;
 }
 
-// 历史价格缓存 (code -> date -> closePrice)
-const priceCache = new Map<string, Map<string, number>>();
-
-// 净值历史缓存 (code -> date -> nav) - 复用 fetchFundNav 的请求
-const navHistoryCache = new Map<string, Map<string, number>>();
-
 /**
  * 获取基金历史收盘价
  */
-export async function fetchHistoricalPrice(code: string, date: string): Promise<number | null> {
+export async function fetchHistoricalPrice(
+  code: string,
+  date: string,
+  ctx?: FetchContext
+): Promise<number | null> {
   // 如果日期为空，直接返回
   if (!date) {
     return null;
   }
 
-  // 检查缓存
-  if (priceCache.has(code)) {
-    const dateMap = priceCache.get(code)!;
-    if (dateMap.has(date)) {
-      return dateMap.get(date)!;
-    }
+  // 检查单次任务/请求作用域缓存
+  const cachedDateMap = ctx?.priceCache.get(code);
+  if (cachedDateMap && cachedDateMap.has(date)) {
+    return cachedDateMap.get(date)!;
   }
 
   return fetchWithRetry(async () => {
@@ -101,7 +113,7 @@ export async function fetchHistoricalPrice(code: string, date: string): Promise<
       return null;
     }
 
-    priceCache.set(code, dateMap);
+    ctx?.priceCache.set(code, dateMap);
     const price = dateMap.get(date);
     if (!price) {
       console.log(`No price for ${code} on ${date}, available: ${Array.from(dateMap.keys()).slice(-3).join(',')}`);
@@ -117,7 +129,10 @@ export async function fetchLOFList(): Promise<Fund[]> {
   const node = 'lof_hq_fund';
   const pageSize = 100;
 
-  const countRes = await fetch(`${SINA_MARKET_CENTER}.getHQNodeStockCount?node=${node}`, { headers: SINA_HEADERS });
+  const countRes = await fetch(`${SINA_MARKET_CENTER}.getHQNodeStockCount?node=${node}`, {
+    headers: SINA_HEADERS,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!countRes.ok) {
     throw new Error(`获取 LOF 数量失败: HTTP ${countRes.status}`);
   }
@@ -131,7 +146,10 @@ export async function fetchLOFList(): Promise<Fund[]> {
   for (let page = 1; page <= Math.ceil(total / pageSize); page++) {
     if (page > 1) await delay(100);
     const url = `${SINA_MARKET_CENTER}.getHQNodeData?page=${page}&num=${pageSize}&sort=symbol&asc=1&node=${node}`;
-    const res = await fetch(url, { headers: SINA_HEADERS });
+    const res = await fetch(url, {
+      headers: SINA_HEADERS,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
     if (!res.ok) {
       throw new Error(`获取 LOF 列表失败: HTTP ${res.status}`);
     }
@@ -183,6 +201,7 @@ async function fetchNavList(code: string, pageSize: number): Promise<Map<string,
   const url = `https://api.fund.eastmoney.com/f10/lsjz?fundCode=${code}&pageIndex=1&pageSize=${pageSize}`;
   const res = await fetch(url, {
     headers: { 'User-Agent': USER_AGENT, 'Referer': 'https://fundf10.eastmoney.com/' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
@@ -202,13 +221,13 @@ async function fetchNavList(code: string, pageSize: number): Promise<Map<string,
 /**
  * 获取基金最新单位净值，同时缓存最近几天的净值供历史趋势复用
  */
-export async function fetchFundNav(code: string): Promise<FundNav | null> {
+export async function fetchFundNav(code: string, ctx?: FetchContext): Promise<FundNav | null> {
   return fetchWithRetry(async () => {
     const history = await fetchNavList(code, 10);
     if (history.size === 0) {
       return null;
     }
-    navHistoryCache.set(code, history);
+    ctx?.navHistoryCache.set(code, history);
     const [navDate, nav] = Array.from(history.entries()).pop()!;
     return { nav, navDate };
   });
@@ -216,16 +235,20 @@ export async function fetchFundNav(code: string): Promise<FundNav | null> {
 
 /**
  * 获取基金多日净值历史（最近N天）
- * 优先使用缓存，避免重复请求
+ * 优先使用单次任务/请求作用域缓存，避免重复请求
  */
-export async function fetchFundNavHistory(code: string, days: number = 10): Promise<Map<string, number>> {
-  const cached = navHistoryCache.get(code);
+export async function fetchFundNavHistory(
+  code: string,
+  days: number = 10,
+  ctx?: FetchContext
+): Promise<Map<string, number>> {
+  const cached = ctx?.navHistoryCache.get(code);
   if (cached && cached.size >= days) {
     return new Map(Array.from(cached.entries()).slice(-days));
   }
   try {
     const history = await fetchNavList(code, days);
-    navHistoryCache.set(code, history);
+    ctx?.navHistoryCache.set(code, history);
     return history;
   } catch {
     return new Map();
@@ -248,7 +271,8 @@ export async function fetchHistoricalPrices(code: string, days: number = 10): Pr
  */
 export async function fetchFundNavBatch(
   codes: string[],
-  concurrency: number = 5
+  concurrency: number = 5,
+  ctx?: FetchContext
 ): Promise<Map<string, FundNav>> {
   const results = new Map<string, FundNav>();
 
@@ -256,7 +280,7 @@ export async function fetchFundNavBatch(
   for (let i = 0; i < codes.length; i += concurrency) {
     const batch = codes.slice(i, i + concurrency);
     const promises = batch.map(async (code) => {
-      const nav = await fetchFundNav(code);
+      const nav = await fetchFundNav(code, ctx);
       return { code, nav };
     });
 
